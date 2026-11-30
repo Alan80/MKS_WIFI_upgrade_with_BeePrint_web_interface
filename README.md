@@ -14,6 +14,14 @@ Version 1.6
 Thanks to Ronaldo Risso for Portuguese language
 
 ##### Changelog
+ - 2026-11-30 MKS WiFi 1.4 (Alan80 fork) Static IP no longer gets lost:
+   - The printer re-sends its Wi-Fi settings whenever the module is in AP mode (e.g. the router is still booting after a power outage). The firmware used to rewrite the EEPROM and **disable the static IP** in that case. Now, if SSID/password are the same, nothing is touched.
+   - `EEPROM.put(flag, 0xff)` wrote 4 bytes (an `int`) and erased 3 bytes of the stored IP address. All flag writes are now 1 byte.
+   - Wi-Fi connection timeout raised from ~25 s to ~60 s; while in fallback AP mode with no client connected, the module reboots every 2 min to retry the router.
+   - Client mode watchdog: reboots the module if the link stays down for more than 5 min.
+   - Static IP values are validated (printer messages and web form); an invalid stored address falls back to DHCP instead of an unreachable IP.
+   - Changing only the Wi-Fi password (same SSID) keeps the static IP.
+   - `MDNS.update()` in the loop, so the `.local` hostname keeps answering.
  - 2023-02-07 BeePrint 1.6.1 MKS WiFi 1.3 Minor fix on Portuguese language and firmware compiled with double MHz (from 80MHz to 160Mhz) for better performance
  - 2023-02-04 BeePrint 1.6 MKS WiFi 1.2 Add Portuguese language (thanks Ronaldo Risso), remaining time and minor fix
  - 2022-02-03 BeePrint 1.5 MKS WiFi 1.2 Better RU translation, fix preload and check the file length

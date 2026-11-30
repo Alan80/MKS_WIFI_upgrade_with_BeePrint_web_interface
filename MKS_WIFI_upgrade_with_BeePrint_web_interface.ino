@@ -71,7 +71,7 @@ extern "C" {
 
 }
 
-char* firmwareVersion = "MISCHIANTI_v1.3";
+char* firmwareVersion = "MISCHIANTI_v1.4";
 
 
 
@@ -97,7 +97,7 @@ uint8_t manual_valid = 0xff; //whether it use static ip
 uint32_t ip_static, subnet_static, gateway_staic, dns_static;
 
 #define BUTTON_PIN -1
-#define MAX_WIFI_FAIL 50
+#define MAX_WIFI_FAIL 120   // ~60-70 s (was 50 = ~25 s)
 #define MAX_LOGGED_IN_CLIENTS 3
 
 
@@ -116,6 +116,33 @@ uint32_t ip_static, subnet_static, gateway_staic, dns_static;
 #define BAK_ADDRESS_MANUAL_MASK   (BAK_ADDRESS_MANUAL_IP + 4)
 #define BAK_ADDRESS_MANUAL_GATEWAY  (BAK_ADDRESS_MANUAL_MASK + 4)
 #define BAK_ADDRESS_MANUAL_DNS    (BAK_ADDRESS_MANUAL_GATEWAY + 4)
+
+#define MANUAL_IP_ENABLED   ((uint8_t)0x0a)
+#define MANUAL_IP_DISABLED  ((uint8_t)0xff)
+
+// --- Wi-Fi / static IP robustness ---
+// Time to wait for the router before falling back to AP mode (MAX_WIFI_FAIL * ~0.5 s).
+// After a power outage the router usually boots slower than the ESP8266.
+// While in fallback AP mode (no client connected), reboot periodically to retry the STA network.
+#define AP_FALLBACK_RETRY_MS   (2UL * 60UL * 1000UL)
+// In client mode, if the Wi-Fi link stays down for this long, reboot the module.
+#define STA_LOST_RESTART_MS    (5UL * 60UL * 1000UL)
+
+bool apFallbackActive = false;      // true when STA is configured but we fell back to AP
+unsigned long apFallbackSince = 0;
+unsigned long staLostSince = 0;
+
+// Writes ONE byte. EEPROM.put(addr, 0xff) writes an int (4 bytes) and
+// overwrites the first 3 bytes of the static IP stored right after the flag.
+static void eepromWriteByte(int addr, uint8_t value)
+{
+  if (EEPROM.read(addr) != value) EEPROM.write(addr, value);
+}
+
+static bool isValidStaticIp(uint32_t ip, uint32_t mask)
+{
+  return ip != 0 && ip != 0xffffffff && mask != 0 && mask != 0xffffffff;
+}
 
 #define LIST_MIN_LEN_SAVE_FILE  100
 #define LIST_MAX_LEN_SAVE_FILE  (1024 * 100)
@@ -999,6 +1026,15 @@ void setup() {
 
     currentState = OperatingState::AccessPoint;
 
+    // STA was configured but the router did not answer in time (e.g. it is
+    // still booting after a power outage): keep retrying instead of staying
+    // in AP mode forever.
+    if (strcmp(wifi_mode, "wifi_mode_sta") == 0)
+    {
+      apFallbackActive = true;
+      apFallbackSince = millis();
+    }
+
   //  package_net_para();
 
   //  Serial.write(uart_send_package, uart_send_size);
@@ -1158,8 +1194,54 @@ unsigned long startTime = millis();
 
 PRINT_STATE prevState = PRINTER_NOT_CONNECT;
 
+// Recovers the connection without user intervention.
+void wifiWatchdog()
+{
+  if (transfer_file_flag) return;   // never reboot during an upload
+
+  unsigned long now = millis();
+
+  if (apFallbackActive)
+  {
+    // Someone is connected to the rescue AP: don't pull the rug
+    if (WiFi.softAPgetStationNum() > 0)
+    {
+      apFallbackSince = now;
+      return;
+    }
+    if (now - apFallbackSince > AP_FALLBACK_RETRY_MS)
+    {
+      DEBUG_PRINTLN(F("Fallback AP timeout, rebooting to retry STA"));
+      delay(100);
+      ESP.restart();
+    }
+    return;
+  }
+
+  if (currentState == OperatingState::Client)
+  {
+    if (WiFi.status() == WL_CONNECTED)
+    {
+      staLostSince = 0;
+      return;
+    }
+    if (staLostSince == 0)
+    {
+      staLostSince = now;
+    }
+    else if (now - staLostSince > STA_LOST_RESTART_MS)
+    {
+      DEBUG_PRINTLN(F("STA link lost for too long, rebooting"));
+      delay(100);
+      ESP.restart();
+    }
+  }
+}
+
 void loop()
 {
+  wifiWatchdog();
+
   if (startTime+interval<millis()){
     DEBUG_PRINT(F("PRINTER STATE --> "))
     DEBUG_PRINT(gPrinterInf.print_state);
@@ -1275,6 +1357,7 @@ void loop()
     case OperatingState::Client:
       server.handleClient();
       webSocket.loop();
+      MDNS.update();   // without this the .local hostname stops answering
 
       if(verification_flag)
       {
@@ -2891,12 +2974,23 @@ static void net_msg_handle(uint8_t * msg, uint16_t msgLen)
     delay(300);
     ESP.restart();
   }
-  else if((cfg_mode == 0x02) && ((currentState == OperatingState::AccessPoint)
-    || (cfg_wifi_len != strlen((const char *)ssid))
-    || (strncmp((const char *)cfg_wifi, (const char *)ssid, cfg_wifi_len) != 0)
-    || (cfg_key_len != strlen((const char *)pass))
-    || (strncmp((const char *)cfg_key,  (const char *)pass, cfg_key_len) != 0)))
+  else if(cfg_mode == 0x02)
   {
+    bool ssidChanged = (cfg_wifi_len != strlen((const char *)ssid))
+      || (strncmp((const char *)cfg_wifi, (const char *)ssid, cfg_wifi_len) != 0);
+    bool keyChanged = (cfg_key_len != strlen((const char *)pass))
+      || (strncmp((const char *)cfg_key,  (const char *)pass, cfg_key_len) != 0);
+
+    if (!ssidChanged && !keyChanged)
+    {
+      // Same network the module already has. The printer re-sends its Wi-Fi
+      // settings when it sees the module in AP mode (e.g. the router was still
+      // booting after a power outage). The original firmware rewrote the EEPROM
+      // and DISABLED the static IP here. Now we keep everything: the
+      // fallback-AP watchdog reboots and retries the STA network.
+      return;
+    }
+
     memset(ssid, 0, sizeof(ssid));
     memset(pass, 0, sizeof(pass));
     memset(wifi_mode, 0, sizeof(wifi_mode));
@@ -2912,9 +3006,14 @@ static void net_msg_handle(uint8_t * msg, uint16_t msgLen)
 
     EEPROM.put(BAK_ADDRESS_WIFI_VALID, valid);
 
-    //Disable manual ip mode
-    EEPROM.put(BAK_ADDRESS_MANUAL_IP_FLAG, 0xff);
-    manual_valid = 0xff;
+    // Disable manual IP only when moving to a DIFFERENT network
+    // (a password change on the same network keeps the static IP).
+    // The stored address is kept, so it can be re-enabled from the web page.
+    if (ssidChanged)
+    {
+      eepromWriteByte(BAK_ADDRESS_MANUAL_IP_FLAG, MANUAL_IP_DISABLED);
+      manual_valid = MANUAL_IP_DISABLED;
+    }
 
     EEPROM.commit();
 
@@ -3011,18 +3110,51 @@ static void scan_wifi_msg_handle()
 
 //IPAddress dnsIP(8, 8, 8, 8);
 
+// Applies the static IP (if enabled and valid) to the station interface.
+// Returns true if a static IP was applied, false if DHCP will be used.
+static bool applyStaticIpIfEnabled()
+{
+  if (manual_valid != MANUAL_IP_ENABLED) return false;
+  if (!isValidStaticIp(ip_static, subnet_static))
+  {
+    DEBUG_PRINTLN(F("Static IP enabled but stored address is invalid, using DHCP"));
+    return false;
+  }
+  IPAddress dns1 = dns_static;
+  IPAddress gw = gateway_staic;
+  if (!dns1.isSet() && gw.isSet())
+  {
+    dns_static = gateway_staic;
+  }
+  return WiFi.config(ip_static, gateway_staic, subnet_static, dns_static);
+}
+
 static void manual_ip_msg_handle(uint8_t * msg, uint16_t msgLen)
 {
 
   if(msgLen < 16)
     return;
 
-  ip_static = (msg[3] << 24) + (msg[2] << 16) + (msg[1] << 8) + msg[0];
-  subnet_static = (msg[7] << 24) + (msg[6] << 16) + (msg[5] << 8) + msg[4];
-  gateway_staic = (msg[11] << 24) + (msg[10] << 16) + (msg[9] << 8) + msg[8];
-  dns_static = (msg[15] << 24) + (msg[14] << 16) + (msg[13] << 8) + msg[12];
+  uint32_t new_ip = ((uint32_t)msg[3] << 24) + ((uint32_t)msg[2] << 16) + ((uint32_t)msg[1] << 8) + msg[0];
+  uint32_t new_sm = ((uint32_t)msg[7] << 24) + ((uint32_t)msg[6] << 16) + ((uint32_t)msg[5] << 8) + msg[4];
+  uint32_t new_gw = ((uint32_t)msg[11] << 24) + ((uint32_t)msg[10] << 16) + ((uint32_t)msg[9] << 8) + msg[8];
+  uint32_t new_dns = ((uint32_t)msg[15] << 24) + ((uint32_t)msg[14] << 16) + ((uint32_t)msg[13] << 8) + msg[12];
 
-  manual_valid = 0xa;
+  // Ignore empty/garbage values coming from the printer
+  if (!isValidStaticIp(new_ip, new_sm))
+    return;
+
+  // Nothing changed: don't reconfigure and don't wear the flash
+  if (manual_valid == MANUAL_IP_ENABLED && new_ip == ip_static && new_sm == subnet_static
+      && new_gw == gateway_staic && new_dns == dns_static)
+    return;
+
+  ip_static = new_ip;
+  subnet_static = new_sm;
+  gateway_staic = new_gw;
+  dns_static = new_dns;
+
+  manual_valid = MANUAL_IP_ENABLED;
 
 
 //  WiFi.config(ip_static, gateway_staic, subnet_static, dns_static, dnsIP);
@@ -3052,6 +3184,7 @@ static void wifi_ctrl_msg_handle(uint8_t * msg, uint16_t msgLen)
   {
     if(!WiFi.isConnected())
     {
+      applyStaticIpIfEnabled();
       WiFi.begin(ssid, pass);
     }
   }
@@ -3077,11 +3210,11 @@ static void wifi_ctrl_msg_handle(uint8_t * msg, uint16_t msgLen)
     EEPROM.put(BAK_ADDRESS_WIFI_SSID, ssid);
     EEPROM.put(BAK_ADDRESS_WIFI_KEY, pass);
 
-    EEPROM.put(BAK_ADDRESS_WIFI_VALID, 0Xff);
+    eepromWriteByte(BAK_ADDRESS_WIFI_VALID, 0xff);
 
-    //Disable manual ip mode
-    EEPROM.put(BAK_ADDRESS_MANUAL_IP_FLAG, 0xff);
-    manual_valid = 0xff;
+    //Disable manual ip mode (1 byte only: keeps the stored address intact)
+    eepromWriteByte(BAK_ADDRESS_MANUAL_IP_FLAG, MANUAL_IP_DISABLED);
+    manual_valid = MANUAL_IP_DISABLED;
 
     EEPROM.commit();
   }
@@ -3474,26 +3607,18 @@ bool TryToConnect()
 
     delay(1000);
 
+    WiFi.setAutoReconnect(true);
+
+    // Always load the stored address (also when disabled) so the web page
+    // shows it and it can be re-enabled without retyping.
     EEPROM.get(BAK_ADDRESS_MANUAL_IP_FLAG, manual_valid);
-    if(manual_valid == 0xa)
-    {
-      uint32_t manual_ip, manual_subnet, manual_gateway, manual_dns;
+    EEPROM.get(BAK_ADDRESS_MANUAL_IP, ip_static);
+    EEPROM.get(BAK_ADDRESS_MANUAL_MASK, subnet_static);
+    EEPROM.get(BAK_ADDRESS_MANUAL_GATEWAY, gateway_staic);
+    EEPROM.get(BAK_ADDRESS_MANUAL_DNS, dns_static);
+    if (manual_valid != MANUAL_IP_ENABLED) manual_valid = MANUAL_IP_DISABLED;
 
-      EEPROM.get(BAK_ADDRESS_MANUAL_IP, ip_static);
-      EEPROM.get(BAK_ADDRESS_MANUAL_MASK, subnet_static);
-      EEPROM.get(BAK_ADDRESS_MANUAL_GATEWAY, gateway_staic);
-      EEPROM.get(BAK_ADDRESS_MANUAL_DNS, dns_static);
-
-//      WiFi.config(ip_static, gateway_staic, subnet_static, dns_static, dnsIP);
-      IPAddress dns1 = dns_static;
-      IPAddress gw = gateway_staic;
-      if (dns1.isSet()){
-
-      }else if (gw.isSet()){
-    	  dns_static = gw;
-      }
-      WiFi.config(ip_static, gateway_staic, subnet_static, dns_static);
-    }
+    applyStaticIpIfEnabled();
 
 //    dns_setserver(1, dnsIP);
 
@@ -3682,19 +3807,27 @@ void onWifiConfig()
     }
 
 
-    ip_static = ip.v4();
-    subnet_static = sm.v4();
-	gateway_staic = gw.v4();
-	dns_static = dns1.v4();
+	if (isStatic==1 && !(ip.isSet() && sm.isSet() && gw.isSet() && dns1.isSet()
+			&& isValidStaticIp(ip.v4(), sm.v4()))) {
+		return server.send(400, FPSTR(STR_MIME_APPLICATION_JSON), F("{\"msg\":\"Configure unsuccessfully! Wrong address value.\",\"error\":true,\"status\":\"KO\"}"));
+	}
 
 	if (isStatic==0) {
-		manual_valid = 0xff;
-	} else if (isStatic==1) {
-		manual_valid = 0xa;
-		if (!(ip.isSet() && sm.isSet() && gw.isSet() && dns1.isSet())) {
-			return server.send(400, FPSTR(STR_MIME_APPLICATION_JSON), F("{\"msg\":\"Configure unsuccessfully! Wrong address value.\",\"error\":true,\"status\":\"KO\"}"));
-
+		manual_valid = MANUAL_IP_DISABLED;
+		// Keep the previous address if the form sent empty fields,
+		// so the static IP can be re-enabled later without retyping it.
+		if (ip.isSet()) {
+			ip_static = ip.v4();
+			subnet_static = sm.v4();
+			gateway_staic = gw.v4();
+			dns_static = dns1.v4();
 		}
+	} else if (isStatic==1) {
+		manual_valid = MANUAL_IP_ENABLED;
+		ip_static = ip.v4();
+		subnet_static = sm.v4();
+		gateway_staic = gw.v4();
+		dns_static = dns1.v4();
 	}
 
 	DEBUG_PRINT(F("ip"));DEBUG_PRINTLN(ip_static);
@@ -3769,7 +3902,12 @@ void onWifiConfig()
       server.send(500, FPSTR(STR_MIME_TEXT_PLAIN), F("wifi password length is not correct, go back and retry"));
       return;
     }
-    else
+    // Compare with the SSID stored in EEPROM (the 'ssid' global may already
+    // have been overwritten by the form arguments above)
+    char storedSsid[32] = {0};
+    EEPROM.get(BAK_ADDRESS_WIFI_SSID, storedSsid);
+    storedSsid[sizeof(storedSsid) - 1] = 0;
+    bool ssidChanged = (strncmp(storedSsid, hidden_ssid, sizeof(storedSsid)) != 0);
     {
       memset(ssid, 0, sizeof(ssid));
       memcpy(ssid, hidden_ssid, sizeof(hidden_ssid));
@@ -3787,8 +3925,12 @@ void onWifiConfig()
 
     EEPROM.put(BAK_ADDRESS_WIFI_VALID, valid);
 
-    EEPROM.put(BAK_ADDRESS_MANUAL_IP_FLAG, 0xff);
-    manual_valid = 0xff;
+    // Keep the static IP when only the password changed on the same network
+    if (ssidChanged || strcmp(wifi_mode, "wifi_mode_ap") == 0)
+    {
+      eepromWriteByte(BAK_ADDRESS_MANUAL_IP_FLAG, MANUAL_IP_DISABLED);
+      manual_valid = MANUAL_IP_DISABLED;
+    }
 
     EEPROM.commit();
 
